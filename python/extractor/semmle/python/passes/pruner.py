@@ -183,24 +183,28 @@ NAME_CONSTS = {
     "None": VAR_IS_NONE,
 }
 
-class SkippedVisitor(ASTVisitor):
+class PruningVisitor(ASTVisitor):
+    '''Collects everything that pruning needs from the AST in a single walk.'''
 
     def __init__(self):
-        self.nodes = set()
+        #Mapping from the AST node for a definition to its boolean constant.
+        self.const_defns = {}
+        self.skipped = set()
+        self.kept = set()
+        #Tests that are not boolean tests.
+        self.not_boolean_tests = set()
+        self.nonlocals = set()
+        self.global_vars = set()
 
+    #Subscripts and attributes are not walked any further,
+    #so `x` is skipped for `x.y` but not for `x.y.z`.
     def visit_Subscript(self, node):
         if isinstance(node.value, ast.Name):
-            self.nodes.add(node.value)
+            self.skipped.add(node.value)
 
     def visit_Attribute(self, node):
         if isinstance(node.value, ast.Name):
-            self.nodes.add(node.value)
-
-class NotBooleanTestVisitor(ASTVisitor):
-    """Visitor that checks if a test is not a boolean test."""
-
-    def __init__(self):
-        self.nodes = set()
+            self.skipped.add(node.value)
 
     def visit_MatchLiteralPattern(self, node):
         # MatchLiteralPatterns _look_ like boolean tests in that they have both a true ("matched")
@@ -213,28 +217,13 @@ class NotBooleanTestVisitor(ASTVisitor):
         #
         # (and similarly for True) as if it was a boolean test. This would cause the true edge
         # (leading to pass) to be pruned later on.
-        self.nodes.add(node.literal)
-
-class NonlocalVisitor(ASTVisitor):
-    def __init__(self):
-        self.names = set()
+        self.not_boolean_tests.add(node.literal)
 
     def visit_Nonlocal(self, node):
-        for name in node.names:
-            self.names.add(name)
-
-class GlobalVisitor(ASTVisitor):
-    def __init__(self):
-        self.names = set()
+        self.nonlocals.update(node.names)
 
     def visit_Global(self, node):
-        for name in node.names:
-            self.names.add(name)
-
-class KeptVisitor(ASTVisitor):
-
-    def __init__(self):
-        self.nodes = set()
+        self.global_vars.update(node.names)
 
     #Keep imports
     def visit_alias(self, node):
@@ -243,9 +232,18 @@ class KeptVisitor(ASTVisitor):
             return
         defn = node.asname
         if hasattr(defn, 'variable'):
-            self.nodes.add(defn)
+            self.const_defns[defn] = bool_const
+            self.kept.add(defn)
 
-def skipped_variables(tree, graph, use_map):
+    def visit_Assign(self, node):
+        bool_const = const_value(node.value)
+        if bool_const is not None:
+            for defn in node.targets:
+                if hasattr(defn, 'variable'):
+                    self.const_defns[defn] = bool_const
+        self.generic_visit(node)
+
+def skipped_variables(ast_skiplist, ast_keeplist, graph, use_map):
     '''Returns a collection of SsaVariables that
     are skipped as possibly mutated.
 
@@ -256,15 +254,9 @@ def skipped_variables(tree, graph, use_map):
     '''
     variables = use_map.values()
     skiplist = set()
-    v = SkippedVisitor()
-    v.visit(tree)
-    ast_skiplist = v.nodes
     for node, var in use_map.items():
         if node.node in ast_skiplist:
             skiplist.add(var)
-    v = KeptVisitor()
-    v.visit(tree)
-    ast_keeplist = v.nodes
     keeplist = set()
     for var in variables:
         defn = graph.get_ssa_definition(var)
@@ -323,24 +315,17 @@ def effective_constants_definitions(bool_const_defns, graph, branching_edges):
     return consts
 
 def do_pruning(tree, graph):
-    v = BoolConstVisitor()
+    v = PruningVisitor()
     v.visit(tree)
-    not_boolean_test = NotBooleanTestVisitor()
-    not_boolean_test.visit(tree)
-    nonlocals = NonlocalVisitor()
-    nonlocals.visit(tree)
-    global_vars = GlobalVisitor()
-    global_vars.visit(tree)
-    bool_const_defns = v.const_defns
     #Need to repeatedly do this until we reach a fixed point
     while True:
         use_map = {}
         for node, var in graph.ssa_uses():
             if isinstance(node.node, ast.Name):
                 use_map[node] = var
-        skiplist = skipped_variables(tree, graph, use_map)
+        skiplist = skipped_variables(v.skipped, v.kept, graph, use_map)
         edges = list(get_branching_edges(tree, graph, use_map))
-        consts = effective_constants_definitions(bool_const_defns, graph, edges)
+        consts = effective_constants_definitions(v.const_defns, graph, edges)
         dominated_by = {}
         #Look for effectively constant definitions that dominate edges on
         #which the relative variable has the inverse sense.
@@ -352,9 +337,9 @@ def do_pruning(tree, graph):
                 continue
             if var in skiplist and bval in (VAR_IS_TRUE, VAR_IS_FALSE):
                 continue
-            if var.variable.id in nonlocals.names:
+            if var.variable.id in v.nonlocals:
                 continue
-            if var.variable.id in global_vars.names:
+            if var.variable.id in v.global_vars:
                 continue
             for defn, const_kind in consts[var]:
                 if not const_kind.contradicts(bval):
@@ -374,7 +359,7 @@ def do_pruning(tree, graph):
             b = const_value(pred.node)
             if b is None:
                 continue
-            if pred.node in not_boolean_test.nodes:
+            if pred.node in v.not_boolean_tests:
                 continue
             if b.contradicts(val):
                 to_be_removed.add((pred, succ))
@@ -383,31 +368,6 @@ def do_pruning(tree, graph):
         for pred, succ in to_be_removed:
             graph.remove_edge(pred, succ)
         graph.clear_computed()
-
-class BoolConstVisitor(ASTVisitor):
-    '''Look for assignments of a boolean constant to a variable.
-    self.const_defns holds a mapping from the AST node for the definition
-    to the True/False value for the constant.'''
-
-    def __init__(self):
-        self.const_defns = {}
-
-
-    def visit_alias(self, node):
-        bool_const = const_value(node.value)
-        if bool_const is None:
-            return
-        defn = node.asname
-        if hasattr(defn, 'variable'):
-            self.const_defns[defn] = bool_const
-
-    def visit_Assign(self, node):
-        bool_const = const_value(node.value)
-        if bool_const is None:
-            return
-        for defn in node.targets:
-            if hasattr(defn, 'variable'):
-                self.const_defns[defn] = bool_const
 
 def _comparison(test):
     # Comparisons to None or ints
